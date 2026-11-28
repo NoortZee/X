@@ -1206,21 +1206,27 @@ fn fmt_raw_submit(v: &Value) -> String {
 /// Тот же алгоритм в `base/hook.js` — именно эта подпись пишется в реплей,
 /// поэтому диагностика и файл не должны показывать разные числа.
 fn layout_fp(dungeon: &Value) -> u64 {
-    let mut h: u32 = 0x811c_9dc5;
+    crate::replay::layout_hash(&dungeon_traps(dungeon)) as u64
+}
+
+/// Ловушки из json-дампа `stones raw` в общий вид реплея: подпись считает один
+/// код (`replay::layout_hash`), иначе диагностика и файл разойдутся.
+fn dungeon_traps(dungeon: &Value) -> Vec<crate::replay::Trap> {
     let Some(list) = dungeon.get("obstacles").and_then(|o| o.as_array()) else {
-        return h as u64;
+        return Vec::new();
     };
-    for item in list {
-        let Some(obs) = item.get("from_rep8") else { continue };
-        for key in ["slot", "type", "x", "y"] {
-            let v = obs.get(key).and_then(|v| v.as_i64()).unwrap_or(i64::MIN) as i32;
-            for b in v.to_le_bytes() {
-                h ^= b as u32;
-                h = h.wrapping_mul(0x0100_0193);
-            }
-        }
-    }
-    h as u64
+    list.iter()
+        .filter_map(|item| {
+            let obs = item.get("from_rep8")?;
+            let num = |key: &str| obs.get(key).and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            Some(crate::replay::Trap {
+                slot: num("slot"),
+                kind: num("type"),
+                x: num("x"),
+                y: num("y"),
+            })
+        })
+        .collect()
 }
 
 /// Список ловушек в компактном виде: "slot:type@x,y". Чтобы расстановку можно
@@ -1654,6 +1660,17 @@ mod tests {
         assert_ne!(layout_fp(&a), layout_fp(&retyped));
         // Пустая раскладка — базис FNV: ровно то же значение считает base/hook.js.
         assert_eq!(layout_fp(&json!({})), 0x811c_9dc5);
+    }
+
+    #[test]
+    fn crumb_type_does_not_change_the_layout_signature() {
+        // Крошки опыта (type 18) сервер ставит заново каждую попытку — подпись
+        // обязана описывать базу, а не попытку.
+        let with = dungeon(&[(0, 1, 256, 114), (1, 18, 10, 10), (2, 18, 300, 20)]);
+        let moved = dungeon(&[(0, 1, 256, 114), (1, 18, 400, 500), (2, 18, 1, 2)]);
+        let without = dungeon(&[(0, 1, 256, 114)]);
+        assert_eq!(layout_fp(&with), layout_fp(&moved));
+        assert_eq!(layout_fp(&with), layout_fp(&without));
     }
 
     #[test]

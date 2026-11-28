@@ -348,7 +348,13 @@ fn layout_status(layout: &Value) -> String {
         .and_then(|v| v.as_array())
         .map(|a| a.len())
         .unwrap_or(0);
-    format!("(база: seed={seed} раскладка={fingerprint}, ловушек {traps})")
+    let crumbs = layout.get("volatile").and_then(|v| v.as_u64()).unwrap_or(0);
+    let crumbs = if crumbs > 0 {
+        format!(", крошек опыта {crumbs} (в подписи не участвуют)")
+    } else {
+        String::new()
+    };
+    format!("(база: seed={seed} раскладка={fingerprint}, ловушек {traps}{crumbs})")
 }
 
 /// Диагностика: почему раскладки нет. Печатает состояние base-хуков, чтобы
@@ -414,6 +420,30 @@ fn state_at_jumps(body_frames: &[Value], anchor: Option<i64>, events: &[ReplayEv
         })
         .cloned()
         .collect()
+}
+
+/// Согласие на сохранение пустой записи: только `y`. Enter, Ctrl+C и любая
+/// другая клавиша означают отказ.
+fn save_empty_answer(line: &str) -> bool {
+    matches!(line.trim(), "y" | "Y")
+}
+
+/// Вопрос о сохранении записи без прыжков. Играть её нечем: в файле останутся
+/// только раскладка базы и снятый кадр.
+fn confirm_save_empty(rx: &mpsc::Receiver<String>, aborted: &AtomicBool) -> bool {
+    println!("⚠ В ПРОГОНЕ НЕТ НИ ОДНОГО ПРЫЖКА — ИГРАТЬ ТАКУЮ ЗАПИСЬ НЕЛЬЗЯ.");
+    println!("СОХРАНИТЬ ТОЛЬКО РАСКЛАДКУ И КАДР? (y — сохранить; любая другая клавиша или Ctrl+C — нет)");
+    let _ = io::stdout().flush();
+    loop {
+        if aborted.load(Ordering::SeqCst) {
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => return save_empty_answer(&line),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
 }
 
 /// Возвращает `true`, если реплей записан: по `false` (Ctrl+C на остановке,
@@ -508,11 +538,18 @@ fn do_record(
         None => (None, None),
     };
     let jumps_count = events.iter().filter(|e| e.name == "jump").count();
+    // Запись без прыжков играть нечем, но в ней есть раскладка базы и кадр:
+    // спрашиваем, сохранять ли её. Согласие — только `y`.
+    let mut empty_record = false;
     if jumps_count == 0 {
-        eprintln!("ERROR main: в прогоне не было ни одного прыжка — файл не создан.");
+        eprintln!("ERROR main: в прогоне не было ни одного прыжка.");
         eprintln!("      реплей хранит прыжки (вызов jumpFn); проверьте, что тап доходит до");
         eprintln!("      игры и уровень разморожен (старт уровня — первый тап по экрану)");
-        return false;
+        if !confirm_save_empty(rx, aborted) {
+            eprintln!("INFO main: реплей не сохранён");
+            return false;
+        }
+        empty_record = true;
     }
 
     if layout.is_null() {
@@ -607,6 +644,7 @@ fn do_record(
     let out = Replay {
         meta: Meta {
             schema: SCHEMA,
+            empty: empty_record,
             base: seed,
             layout: fingerprint.clone(),
             variant: Some(variant),
@@ -651,6 +689,12 @@ fn do_record(
         eprintln!(
             "WARN main: состояния на прыжках меньше, чем прыжков ({state_rows} из {jumps_count})"
         );
+    }
+    if empty_record {
+        eprintln!(
+            "INFO main: запись без прыжков сохранена ради раскладки и кадра — играть её нельзя"
+        );
+        return false;
     }
     true
 }
@@ -908,6 +952,13 @@ fn do_play(
     let Some(replay) = load_for_play(&path, &reason) else {
         return;
     };
+    // Запись без прыжков (сохранена по явному согласию): играть в ней нечего.
+    if replay.meta.empty {
+        println!(
+            "в этой записи нет прыжков — играть нечего (сохранены только раскладка базы и кадр)."
+        );
+        return;
+    }
     let Some(anchor) = replay.anchor_frame else {
         println!("в {} нет якоря — играть нельзя.", path.display());
         return;
@@ -1679,6 +1730,22 @@ fn run_session<'a>(
 
 
 
+
+#[cfg(test)]
+mod empty_record_tests {
+    use super::*;
+
+    #[test]
+    fn only_y_saves_an_empty_record() {
+        for yes in ["y", "Y", " y "] {
+            assert!(save_empty_answer(yes), "{yes:?} — согласие");
+        }
+        // Enter, Ctrl+C и всё остальное — отказ.
+        for no in ["", "n", "N", "yes", "да", "1", "no", "yep"] {
+            assert!(!save_empty_answer(no), "{no:?} не согласие");
+        }
+    }
+}
 
 #[cfg(test)]
 mod record_state_tests {

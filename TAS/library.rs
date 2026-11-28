@@ -54,6 +54,8 @@ pub(crate) struct Peek {
     /// Шаги плана по времени (`+400ms`): для них счётчик прыжков равен нулю.
     ms_steps: usize,
     has_state: bool,
+    /// Запись без прыжков: её можно показать в списке, но играть нечего.
+    empty: bool,
 }
 
 pub(crate) fn peek_replay_result(path: &Path) -> Result<Peek, String> {
@@ -65,6 +67,7 @@ pub(crate) fn peek_replay_result(path: &Path) -> Result<Peek, String> {
         jumps: replay.events.iter().filter(|e| e.name == "jump").count(),
         ms_steps: replay.ms_steps.len(),
         has_state: replay.has_state,
+        empty: replay.meta.empty,
     })
 }
 
@@ -111,12 +114,19 @@ impl ReplayVariant {
                 .and_then(|n| n.to_str())
                 .unwrap_or("?"),
             self.plan_label(),
-            if self.has_state { "" } else { ", БЛОКА STATE НЕТ!!!" }
+            if self.has_state || (self.jumps == 0 && self.ms_steps == 0) {
+                ""
+            } else {
+                ", БЛОКА STATE НЕТ!!!"
+            }
         )
     }
 
     /// Что внутри: прыжки в кадрах или шаги по времени.
     pub(crate) fn plan_label(&self) -> String {
+        if self.jumps == 0 && self.ms_steps == 0 {
+            return "без прыжков (только раскладка)".to_string();
+        }
         if self.ms_steps > 0 {
             format!(
                 "{} {} по времени",
@@ -154,6 +164,11 @@ pub(crate) fn find_replay_for(root: &Path, seed: Option<i64>, layout: Option<&st
     for path in list_replays(root) {
         let peek = peek_replay(&path);
         if peek.base != Some(seed) {
+            continue;
+        }
+        // Пустая запись (без прыжков) в предложении сыграть не участвует:
+        // играть в ней нечего, но в списке `replays` она остаётся.
+        if peek.empty {
             continue;
         }
         match peek.layout.as_deref() {
@@ -242,28 +257,34 @@ pub(crate) fn pick_by_layout(root: &Path, seed: Option<i64>, layout: Option<&str
     if all.is_empty() {
         return None;
     }
+    // Запись без прыжков не играется: в автоподборе она не участвует, но в
+    // списке `replays` остаётся видимой.
+    let playable: Vec<&PathBuf> = all.iter().filter(|path| !peek_replay(path).empty).collect();
     if let Some(layout) = layout {
-        for path in &all {
+        for path in &playable {
             if peek_replay(path).layout.as_deref() == Some(layout) {
-                return Some((path.clone(), format!("совпала подпись раскладки {layout}")));
+                return Some(((*path).clone(), format!("совпала подпись раскладки {layout}")));
             }
         }
     }
     if let Some(seed) = seed {
-        for path in &all {
+        for path in &playable {
             if peek_replay(path).base == Some(seed) {
                 return Some((
-                    path.clone(),
+                    (*path).clone(),
                     format!("подписи нет, но скелет seed={seed} тот же"),
                 ));
             }
         }
     }
+    let Some(fallback) = playable.first() else {
+        return None;
+    };
     let why = match layout {
         Some(layout) => format!("подписи {layout} нет ни в одном файле — беру самый свежий"),
         None => "раскладку на экране прочитать не удалось — беру самый свежий".to_string(),
     };
-    Some((all[0].clone(), why))
+    Some(((*fallback).clone(), why))
 }
 
 /// Раскладка базы из модуля base (только чтение).
@@ -624,6 +645,48 @@ mod watch_tests {
         };
         save_replay_md(&path, &replay).unwrap();
         path
+    }
+
+    #[test]
+    fn empty_record_is_listed_but_not_picked_for_play() {
+        let root = std::env::temp_dir().join(format!("kot_tas_empty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("199477120");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Пустая запись: шапка с меткой, раскладка, без плана.
+        let empty_path = dir.join("20260101-000001(1).md");
+        let empty = Replay {
+            meta: Meta {
+                schema: SCHEMA,
+                empty: true,
+                base: Some(199_477_120),
+                layout: Some("16f12745".into()),
+                variant: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save_replay_md(&empty_path, &empty).unwrap();
+        let playable = write_replay(&root, 199_477_120, "16f12745", Some(2));
+
+        // Автоподбор и предложение играют только полную запись.
+        let picked = pick_by_layout(&root, Some(199_477_120), Some("16f12745")).unwrap();
+        assert_eq!(picked.0, playable);
+        match find_replay_for(&root, Some(199_477_120), Some("16f12745")) {
+            ReplayMatch::Exact(variants) => assert_eq!(variants.len(), 1, "пустая не предлагается"),
+            other => panic!("ожидалось точное совпадение, получено {other:?}"),
+        }
+        // В списке она видна и честно подписана.
+        let listed = format_replays(&root, Some((199_477_120, "16f12745".into())), true).join("\n");
+        let empty_line = listed
+            .lines()
+            .find(|line| line.contains("без прыжков"))
+            .unwrap_or_else(|| panic!("{listed}"));
+        assert!(
+            !empty_line.contains("БЛОКА STATE НЕТ"),
+            "у пустой записи нет плана, предупреждение про state лишнее: {empty_line}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

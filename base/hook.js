@@ -153,6 +153,16 @@ function _obstacles(dungeon) {
     return out;
 }
 
+// Типы, которые сервер расставляет заново на каждую попытку и которые поэтому
+// не участвуют в подписи раскладки: 18 — крошка опыта (`ExpCrumb`). Тип взят из
+// бинаря: GameScene2::loadDungeon делает switch по obstacle+0x48, case 18 идёт в
+// new(0x168) — размер ExpCrumb (analysis/report/XP_CRUMBS_EXPCRUMB.md).
+const VOLATILE_OBSTACLES = [18];
+
+function isVolatileObstacle(type) {
+    return VOLATILE_OBSTACLES.indexOf(type | 0) !== -1;
+}
+
 // FNV-1a 32 по (slot, type, x, y) каждой ловушки: подпись раскладки.
 // Одна и та же расстановка -> одна и та же подпись; реплей сверяется по ней,
 // потому что f5 (Dungeon.f5) общий у разных баз и сам по себе базу не
@@ -160,6 +170,7 @@ function _obstacles(dungeon) {
 function fingerprint(traps) {
     let h = 0x811c9dc5;
     for (const t of traps) {
+        if (isVolatileObstacle(t.type)) continue;
         for (const value of [t.slot, t.type, t.x, t.y]) {
             const v = value | 0;
             for (let i = 0; i < 4; i++) {
@@ -190,6 +201,8 @@ function layoutOf(dungeon) {
         } catch (e) {}
     }
     out.layout = fingerprint(out.traps);
+    // Сколько объектов не участвует в подписи: видно в статусе и в логе записи.
+    out.volatile = out.traps.filter(function (t) { return isVolatileObstacle(t.type); }).length;
     return out;
 }
 
@@ -513,8 +526,8 @@ rpc.exports = {
         }
         const d = CURRENT.dungeon;
         return { ok: true, source: 'load', seed: d.seed, mode: d.mode, f4: d.f4,
-                 layout: d.layout, traps: d.traps, loads: LOAD_EVENTS,
-                 parses: PARSE_EVENTS };
+                 layout: d.layout, traps: d.traps, volatile: d.volatile,
+                 loads: LOAD_EVENTS, parses: PARSE_EVENTS };
     },
     status: function () {
         return {

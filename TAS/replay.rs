@@ -21,6 +21,40 @@ use thiserror::Error;
 /// Версия схемы файла. Несовпадение — отказ с явной ошибкой, без «догадок».
 pub const SCHEMA: u32 = 1;
 
+/// Типы объектов, которые не участвуют в подписи раскладки. 18 — `ExpCrumb`
+/// (зелёная крошка опыта): сервер расставляет их заново на каждую попытку, из-за
+/// чего у одной и той же базы получалась другая подпись. Тип подтверждён
+/// бинарём: `GameScene2::loadDungeon` (RVA 0x1089780) делает switch по
+/// `obstacle+0x48` для type-1 в 0..=17, и case 18 идёт в `ZObject::new(0x168)` —
+/// это размер `ExpCrumb` (см. `analysis/report/XP_CRUMBS_EXPCRUMB.md`).
+pub const VOLATILE_OBSTACLE_TYPES: &[i64] = &[18];
+
+/// Участвует ли объект в подписи раскладки.
+pub fn is_volatile_obstacle(kind: i64) -> bool {
+    VOLATILE_OBSTACLE_TYPES.contains(&kind)
+}
+
+/// FNV-1a 32 по (slot, type, x, y) стабильных ловушек — ровно то же считает
+/// `base/hook.js::fingerprint`. Подпись описывает авторскую раскладку базы, а не
+/// то, что сервер подкинул в конкретную попытку.
+pub fn layout_hash(traps: &[Trap]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for trap in traps.iter().filter(|trap| !is_volatile_obstacle(trap.kind)) {
+        for value in [trap.slot, trap.kind, trap.x, trap.y] {
+            for byte in (value as i32).to_le_bytes() {
+                h ^= byte as u32;
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        }
+    }
+    h
+}
+
+/// Подпись раскладки в том виде, в каком она лежит в шапке реплея.
+pub fn layout_fingerprint(traps: &[Trap]) -> String {
+    format!("{:08x}", layout_hash(traps))
+}
+
 #[derive(Error, Debug)]
 pub enum ReplayIoError {
     #[error("failed to write replay: {0}")]
@@ -60,6 +94,11 @@ pub struct Trap {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Meta {
     pub schema: u32,
+    /// Запись без прыжков, сохранённая по явному согласию оператора: план пуст,
+    /// файл читается (есть раскладка и кадр), но играть в нём нечего. Метка
+    /// нужна, чтобы загрузчик не принимал за такую запись битый файл.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub empty: bool,
     /// `Dungeon.f5` — скелет базы: сколько ловушек и какая арена.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<i64>,
@@ -87,6 +126,10 @@ pub struct Meta {
     pub screenshot: Option<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn default_fps() -> f64 {
     60.0
 }
@@ -99,6 +142,7 @@ impl Default for Meta {
     fn default() -> Self {
         Self {
             schema: SCHEMA,
+            empty: false,
             base: None,
             layout: None,
             fps: 60.0,
@@ -292,6 +336,9 @@ fn state_rows(body_frames: &[Value]) -> (Vec<String>, usize) {
 
 fn meta_block(meta: &Meta) -> Vec<String> {
     let mut out = vec![format!("schema: {}", meta.schema)];
+    if meta.empty {
+        out.push("empty: true".into());
+    }
     if let Some(base) = meta.base {
         out.push(format!("base: {base}"));
     }
@@ -401,7 +448,7 @@ pub fn save_replay_md(path: &Path, replay: &Replay) -> Result<usize, ReplayIoErr
     // Инвариант: сохранённый файл обязан читаться обратно. Прогон без прыжков
     // (только якорь) загрузчик отвергает — значит и записывать его незачем.
     let jumps = replay.events.iter().filter(|e| e.name == "jump").count();
-    if jumps == 0 && replay.ms_steps.is_empty() {
+    if jumps == 0 && replay.ms_steps.is_empty() && !replay.meta.empty {
         return Err(ReplayIoError::at(
             path,
             "в прогоне нет ни одного прыжка — сохранять нечего",
@@ -413,7 +460,7 @@ pub fn save_replay_md(path: &Path, replay: &Replay) -> Result<usize, ReplayIoErr
         build_ms_script(&replay.ms_steps)
     };
     let (rows, skipped) = state_rows(&replay.body_frames);
-    if script.is_empty() && rows.is_empty() {
+    if script.is_empty() && rows.is_empty() && !replay.meta.empty {
         return Err(ReplayIoError::at(
             path,
             "нет ни прыжков, ни эталона состояния — сохранять нечего",
@@ -746,6 +793,17 @@ pub fn parse_replay_md(path: &Path, text: &str) -> Result<Replay, ReplayIoError>
         .replace('\r', "\n");
     let (blocks, _prose) = split_blocks(&clean).map_err(|e| ReplayIoError::at(path, e))?;
     let Blocks { meta, traps, script, state } = collect_blocks(path, &blocks)?;
+    // Подпись раскладки — свойство самих ловушек файла, а не кэш в шапке:
+    // пересчитываем её из `traps`. Так записи, сделанные до исключения крошек
+    // опыта, снова совпадают с базой (раньше `ExpCrumb` входил в подпись).
+    let meta = if traps.is_empty() {
+        meta
+    } else {
+        Meta {
+            layout: Some(layout_fingerprint(&traps)),
+            ..meta
+        }
+    };
 
     let (anchor_kind, anchor_frame) = match meta.anchor.as_deref() {
         Some(text) => match text.split_once('@') {
@@ -831,7 +889,9 @@ pub fn parse_replay_md(path: &Path, text: &str) -> Result<Replay, ReplayIoError>
         (None, Some(state_frames)) => sorted(state_frames.clone()),
         (Some(script_frames), None) => sorted(script_frames.clone()),
         (None, None) => {
-            if ms_steps.is_empty() {
+            // Плана нет вовсе: либо битый файл, либо пустая запись, сохранённая
+            // по согласию оператора (метка `empty: true`).
+            if ms_steps.is_empty() && !meta.empty {
                 return Err(ReplayIoError::at(
                     path,
                     "нет ни блока state, ни шагов в блоке frames",
@@ -840,7 +900,7 @@ pub fn parse_replay_md(path: &Path, text: &str) -> Result<Replay, ReplayIoError>
             Vec::new()
         }
     };
-    if jump_frames.is_empty() && ms_steps.is_empty() {
+    if jump_frames.is_empty() && ms_steps.is_empty() && !meta.empty {
         return Err(ReplayIoError::at(
             path,
             "в файле нет прыжков (только якорь) — играть нечего",
@@ -908,6 +968,7 @@ mod tests {
         let mut replay = Replay {
             meta: Meta {
                 schema: SCHEMA,
+                empty: false,
                 base: Some(199_477_120),
                 layout: Some("df5c0d85".into()),
                 fps: 60.0,
@@ -962,6 +1023,110 @@ mod tests {
     }
 
     #[test]
+    fn layout_ignores_exp_crumbs() {
+        let traps = |crumps: &[(i64, i64, i64, i64)]| {
+            let mut all = vec![
+                Trap { slot: 0, kind: 1, x: 64, y: 306 },
+                Trap { slot: 1, kind: 2, x: 576, y: 291 },
+                Trap { slot: 2, kind: 11, x: 64, y: 192 },
+            ];
+            all.extend(crumps.iter().map(|(slot, kind, x, y)| Trap {
+                slot: *slot,
+                kind: *kind,
+                x: *x,
+                y: *y,
+            }));
+            all
+        };
+        // Крошки опыта (type 18) сервер ставит заново каждую попытку.
+        let a = traps(&[(8, 18, 156, 306), (9, 18, 203, 25), (10, 18, 199, 56)]);
+        let b = traps(&[(8, 18, 11, 11), (9, 18, 500, 20), (10, 18, 33, 480)]);
+        assert_eq!(layout_hash(&a), layout_hash(&b), "крошки не двигают подпись");
+        // Настоящая ловушка двигает.
+        let mut moved = a.clone();
+        moved[0].x = 128;
+        assert_ne!(layout_hash(&a), layout_hash(&moved));
+        // И крошка-тип 18 не считается ловушкой в подписи.
+        assert_eq!(layout_hash(&a), layout_hash(&a[..3]));
+    }
+
+    #[test]
+    fn load_recomputes_layout_so_old_records_match() {
+        // Так файл писался до фикса: подпись 8dab014f посчитана с крошками и
+        // равна f03151ee (проверено на реальной записи 142614553/…(1).md).
+        let text = r#"
+```yaml
+schema: 1
+base: 142614553
+layout: f03151ee
+anchor: first_hero_update@42
+jumps: 1
+```
+
+```yaml
+traps:
+  - { slot: 0, type: 1, x: 64, y: 306 }
+  - { slot: 1, type: 2, x: 576, y: 291 }
+  - { slot: 2, type: 11, x: 64, y: 192 }
+  - { slot: 3, type: 12, x: 320, y: 192 }
+  - { slot: 4, type: 11, x: 128, y: 320 }
+  - { slot: 5, type: 42, x: 544, y: 160 }
+  - { slot: 6, type: 4, x: 672, y: 160 }
+  - { slot: 7, type: 42, x: 672, y: 160 }
+  - { slot: 8, type: 18, x: 156, y: 306 }
+  - { slot: 9, type: 18, x: 203, y: 25 }
+  - { slot: 10, type: 18, x: 199, y: 56 }
+```
+
+```frames
+delta: true
++0
+```
+"#;
+        let replay = parse_replay_md(std::path::Path::new("old.md"), text).unwrap();
+        assert_eq!(replay.meta.layout.as_deref(), Some("8dab014f"));
+        assert!(replay.traps.iter().any(|t| t.kind == 18), "сами крошки в файле остаются");
+    }
+    #[test]
+    fn empty_record_roundtrips_by_explicit_consent() {
+        let path = temp_path("empty");
+        let replay = Replay {
+            meta: Meta {
+                schema: SCHEMA,
+                empty: true,
+                base: Some(142_614_553),
+                jumps: 0,
+                ..Default::default()
+            },
+            traps: vec![Trap { slot: 0, kind: 1, x: 64, y: 306 }],
+            ..Default::default()
+        };
+        save_replay_md(&path, &replay).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("empty: true"), "{text}");
+        let loaded = load_replay_md(&path).unwrap();
+        assert!(loaded.meta.empty, "метка читается обратно");
+        assert_eq!(loaded.traps, replay.traps);
+        assert!(loaded.events.iter().all(|e| e.name != "jump"));
+        assert!(!loaded.has_state);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn jump_less_file_without_marker_is_still_refused() {
+        // Метка `empty: true` — единственное, что отличает согласованную пустую
+        // запись от битого файла.
+        let text = "```yaml\nschema: 1\nbase: 1\njumps: 0\n```\n";
+        let err = parse_replay_md(std::path::Path::new("x.md"), text).unwrap_err();
+        // Сообщение — про отсутствующий план; главное, что файл отвергнут.
+        let reason = format!("{err}");
+        assert!(
+            reason.contains("нет ни блока state") || reason.contains("нет прыжков"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn markdown_roundtrip_keeps_jumps_state_and_traps() {
         let path = temp_path("roundtrip");
         let original = sample();
@@ -977,7 +1142,9 @@ mod tests {
         assert_eq!(loaded.body_frames, original.body_frames);
         assert_eq!(loaded.traps, original.traps);
         assert_eq!(loaded.meta.base, original.meta.base);
-        assert_eq!(loaded.meta.layout.as_deref(), Some("df5c0d85"));
+        // Подпись при загрузке пересчитывается из ловушек файла.
+        assert_eq!(loaded.meta.layout.as_deref(), Some(layout_fingerprint(&original.traps).as_str()));
+        assert_eq!(loaded.meta.layout.as_deref(), Some("402f92d3"));
         assert_eq!(loaded.meta.variant, Some(2));
         assert!(loaded.has_state, "блок state записан и прочитан");
         assert_eq!(loaded.anchor_frame, Some(100));

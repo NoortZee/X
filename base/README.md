@@ -18,6 +18,14 @@ Rust-модуль TUI-приложения `kot-tas`, по аналогии с `
 | `hook.js` | frida-агент: подмена в `Message::SerializeToArray`, сжатие макета в одну точку |
 | `../memory/offsets.js` | секции `protocol`: AOB-сигнатуры, фолбэк-RVA, смещения обёртки, геометрия арены, `protocol.dungeon` (парсеры и смещения `Dungeon`) |
 
+Подпись раскладки (`layout`) считается по `slot/type/x/y` **стабильных** ловушек:
+крошки опыта (`ExpCrumb`, тип 18) в неё не входят — сервер расставляет их заново
+на каждую попытку, и с ними одна и та же база давала разные подписи. Тип взят из
+бинаря (`GameScene2::loadDungeon`: switch по `obstacle+0x48`, case 18 →
+`new(0x168)`), разбор — `../analysis/report/XP_CRUMBS_EXPCRUMB.md`. Список —
+`VOLATILE_OBSTACLES` в `hook.js`; ту же подпись считает `TAS/replay.rs::layout_hash`
+(его зовёт `stones`), поэтому Rust и JS не могут разойтись.
+
 ## Конфиг (`config.yaml`)
 
 ```yaml
