@@ -468,8 +468,9 @@ rpc.exports = {
         OFFSET_Y = 0;
         if (d === 'left') OFFSET_X = -step;
         else if (d === 'right') OFFSET_X = step;
-        else if (d === 'up') OFFSET_Y = step;
-        else if (d === 'down') OFFSET_Y = -step;
+        // Ось Y идёт вниз, как на экране: вверх — минус по Y, вниз — плюс.
+        else if (d === 'up') OFFSET_Y = -step;
+        else if (d === 'down') OFFSET_Y = step;
         else throw new Error('dir: left/right/up/down');
         ENABLED = (OFFSET_X !== 0 || OFFSET_Y !== 0);
         return { cells: n, cellPx: CELL_PX, dir: d,

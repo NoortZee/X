@@ -46,13 +46,15 @@ impl Direction {
     }
 
     /// Смещение в пикселях для заданного числа клеток.
+    ///
+    /// Ось Y в протоколе идёт вниз, как на экране: вверх — это минус по Y.
     pub fn offset_px(self, cells: i64, cell_px: i64) -> (i64, i64) {
         let px = cells.saturating_mul(cell_px);
         match self {
             Direction::Left => (-px, 0),
             Direction::Right => (px, 0),
-            Direction::Up => (0, px),
-            Direction::Down => (0, -px),
+            Direction::Up => (0, -px),
+            Direction::Down => (0, px),
         }
     }
 }
@@ -129,10 +131,17 @@ mod tests {
 
         let cfg = BaseConfig {
             cells: 1,
+            dir: Direction::Up,
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolve(), (0, -64), "вверх — это минус по Y (ось вниз)");
+
+        let cfg = BaseConfig {
+            cells: 1,
             dir: Direction::Down,
             ..Default::default()
         };
-        assert_eq!(cfg.resolve(), (0, -64));
+        assert_eq!(cfg.resolve(), (0, 64));
     }
 
     #[test]

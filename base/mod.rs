@@ -31,6 +31,7 @@ pub const HELP: &str = r#"=== base — сохранение базы (серве
   base                     эта справка / состояние модуля
   base cells <N> <dir>     сдвиг на N клеток: left | right | up | down
   base px <dx> <dy>        сдвиг в пикселях (например: base px -32 0)
+                             ось Y идёт вниз, как на экране: up = -dy, down = +dy
   base on                  включить подмену с текущим смещением
   base off                 выключить (дельты уходят как есть)
   base reset [x y]         все объекты базы в одну точку (по умолчанию 448 224)
@@ -40,6 +41,7 @@ pub const HELP: &str = r#"=== base — сохранение базы (серве
 
 Примеры:
   base cells 1 left        сдвинуть перемещённую ловушку на клетку влево
+  base cells 1 up          на клетку вверх (в протокол уходит dy = -64)
   base px 32 0             на 32 px вправо
   base off                 вернуть штатное поведение
   base reset               собрать всю базу в центр арены
@@ -298,6 +300,7 @@ impl<'a> BaseModule<'a> {
     pub fn dungeon_snapshot(&mut self) -> Result<Value, BaseError> {
         self.rpc("dungeonSnapshot", None)
     }
+
 
     /// Что нужно восстановить после переподключения к игре.
     pub fn snapshot(&self) -> BaseSnapshot {

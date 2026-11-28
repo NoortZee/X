@@ -160,6 +160,12 @@ pub struct OrchestratorConfig {
     pub predict_lead_ms: f64,
     #[serde(default)]
     pub predict_margin_ms: f64,
+
+    /// Пауза между стартовым тапом и прыжком «в нулевой кадр», мс. 0 — авто:
+    /// (1 + delta) кадров по `nominal_fps` (герой обновляется через кадр после
+    /// разморозки). Нужна только когда первый прыжок плана — кадр 0/1.
+    #[serde(default)]
+    pub zero_frame_gap_ms: f64,
     #[serde(default = "d_3")]
     pub poll_interval_ms: u64,
     #[serde(default = "d_30")]

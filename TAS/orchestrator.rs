@@ -5,12 +5,16 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::config::Config;
+use crate::config::{Config, OrchestratorConfig};
 use crate::frida_agent::{AgentError, PlayState, TasAgent};
 use crate::phantom::PhantomBridge;
 use crate::replay::{build_plan, find_anchor, PlanStep, Replay};
 
 pub const OVERSHOOT_TOLERANCE: i64 = 10;
+/// Насколько близко к якорю первый прыжок ещё считается «нулевым кадром»:
+/// цель наступает не позже кадра, в котором хост узнаёт якорь, поэтому обычным
+/// тапом её не достать. Такой шаг выполняет пара тапов (старт уровня + прыжок).
+pub const ZERO_FRAME_MAX_DELTA: i64 = 1;
 pub const MISSED: i64 = -99999;
 
 #[derive(Error, Debug)]
@@ -90,6 +94,45 @@ pub fn effective_wall_timeout(configured_raw: Option<f64>, nominal_fps: f64, pla
         );
     }
     Some(effective)
+}
+
+
+/// Первый шаг плана, который обычным путём не достать (`delta <= 1`).
+pub fn needs_bootstrap(plan: &[PlanStep]) -> Option<PlanStep> {
+    plan.first()
+        .filter(|step| step.frame_delta <= ZERO_FRAME_MAX_DELTA)
+        .cloned()
+}
+
+/// Пауза между стартовым тапом и прыжком: герой обновляется через кадр после
+/// разморозки, поэтому по умолчанию `(1 + delta)` кадров. Период кадра берётся
+/// измеренный (`frame_ms`), а если измерить не удалось — номинальный; явное
+/// `zero_frame_gap_ms` в конфиге важнее автоматики.
+pub fn zero_frame_gap_ms(o: &OrchestratorConfig, delta: i64, frame_ms: f64) -> f64 {
+    if o.zero_frame_gap_ms > 0.0 {
+        return o.zero_frame_gap_ms;
+    }
+    let frame = if frame_ms.is_finite() && frame_ms > 1.0 {
+        frame_ms
+    } else {
+        1000.0 / o.nominal_fps.max(1.0)
+    };
+    (1 + delta.max(0)) as f64 * frame
+}
+
+/// Живой период кадра: два опроса счётчика с паузой 30 мс. Нужен стартовому
+/// тапу «нулевой кадр»: пауза считается в кадрах игры, а не по номинальному FPS.
+fn measure_frame_ms(agent: &mut TasAgent<'_>) -> Option<f64> {
+    let first = agent.play_state().ok()?.frame?;
+    let t0 = Instant::now();
+    thread::sleep(Duration::from_millis(30));
+    let second = agent.play_state().ok()?.frame?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if second <= first {
+        return None;
+    }
+    let ms = dt_ms / (second - first) as f64;
+    (ms.is_finite() && (1.0..200.0).contains(&ms)).then_some(ms)
 }
 
 fn median_i64(vals: &[i64]) -> Option<f64> {
@@ -226,11 +269,83 @@ impl<'c> Orchestrator<'c> {
         );
         eprintln!("INFO orch: tap position: ({}, {})", self.tap_x, self.tap_y);
 
+        // Первый прыжок «в нулевой кадр» обычным путём не достать: цель наступает
+        // не позже кадра, в котором хост узнаёт якорь. Пару тапов делает сам TAS:
+        // 1-й стартует уровень, 2-й прыгает в первом кадре героя.
+        let bootstrap = needs_bootstrap(plan);
+        if let Some(step) = &bootstrap {
+            match agent.play_state() {
+                Ok(st) if st.phase == "waiting_unfreeze" => {}
+                Ok(st) => eprintln!(
+                    "WARN orch: нулевой кадр: фаза {} вместо waiting_unfreeze — уровень уже стартовал, тапы уйдут как есть",
+                    st.phase
+                ),
+                Err(e) => eprintln!("WARN orch: нулевой кадр: play_state: {e}"),
+            }
+            let frame_ms = measure_frame_ms(agent);
+            let gap_ms = zero_frame_gap_ms(o, step.frame_delta, frame_ms.unwrap_or(f64::NAN));
+            eprintln!(
+                "INFO orch: нулевой кадр: idx={} delta={} кадр≈{} мс — стартовый тап TAS, прыжок через {gap_ms:.1} мс",
+                step.idx,
+                step.frame_delta,
+                frame_ms
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "?".into())
+            );
+            let start = phantom.tap(self.tap_x, self.tap_y);
+            if !start.ok {
+                return Err(ReplayError::Msg(format!(
+                    "нулевой кадр: стартовый тап не прошёл: {}",
+                    start.error.unwrap_or_default()
+                )));
+            }
+            thread::sleep(Duration::from_micros((gap_ms * 1000.0) as u64));
+            let jump = phantom.tap(self.tap_x, self.tap_y);
+            if !jump.ok {
+                return Err(ReplayError::Msg(format!(
+                    "нулевой кадр: тап-прыжок не прошёл: {}",
+                    jump.error.unwrap_or_default()
+                )));
+            }
+            eprintln!(
+                "INFO orch: нулевой кадр: тапы {:.1} мс + {:.1} мс (старт/прыжок)",
+                start.duration_ms, jump.duration_ms
+            );
+        }
+
         let initial_state = self.wait_playing(agent, aborted)?;
         let wall0 = Instant::now();
         let mut fire_log = Vec::with_capacity(plan.len());
+        if let Some(step) = &bootstrap {
+            let target = initial_state.anchor.unwrap_or(0) + step.frame_delta;
+            let mut rec = self
+                .try_covered_by_user_tap(agent, step, target)
+                .unwrap_or(FireRecord {
+                    frame_error: MISSED,
+                    tap_ack_ms: 0.0,
+                    tap_count: 2,
+                    note: "zero_frame_bootstrap".into(),
+                });
+            if rec.note == "covered_by_user_tap" {
+                rec.note = "zero_frame_bootstrap".into();
+            }
+            let err = if rec.frame_error == MISSED {
+                "промах".to_string()
+            } else {
+                format!("{:+}", rec.frame_error)
+            };
+            eprintln!(
+                "INFO orch: нулевой кадр: idx={} target={} err={} note={}",
+                step.idx, target, err, rec.note
+            );
+            fire_log.push(rec);
+        }
 
         for (i, step) in plan.iter().enumerate() {
+            // Первый шаг уже сделан парой тапов.
+            if bootstrap.is_some() && i == 0 {
+                continue;
+            }
             if aborted.load(Ordering::SeqCst) {
                 return Err(ReplayError::Aborted);
             }
@@ -788,6 +903,60 @@ impl<'c> Orchestrator<'c> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn orch_cfg() -> OrchestratorConfig {
+        OrchestratorConfig {
+            nominal_fps: 60.0,
+            predict_lead_ms: 0.0,
+            predict_margin_ms: 0.0,
+            zero_frame_gap_ms: 0.0,
+            poll_interval_ms: 3,
+            post_tap_check_ms: 30,
+            retry_on_miss: true,
+            retry_delay_ms: 50,
+            fire_hard_deadline_s: 15.0,
+            wall_timeout_s: None,
+            verify_body_frames: false,
+        }
+    }
+
+    fn plan_of(deltas: &[i64]) -> Vec<PlanStep> {
+        deltas
+            .iter()
+            .enumerate()
+            .map(|(idx, delta)| PlanStep {
+                idx,
+                rec_frame: 100 + delta,
+                frame_delta: *delta,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_jump_on_zero_frame_needs_bootstrap() {
+        assert_eq!(needs_bootstrap(&plan_of(&[0, 5])).map(|s| s.frame_delta), Some(0));
+        assert_eq!(needs_bootstrap(&plan_of(&[1, 5])).map(|s| s.frame_delta), Some(1));
+        // Дальше первого шага не смотрим: остальные достаются обычным тапом.
+        assert!(needs_bootstrap(&plan_of(&[2, 0])).is_none());
+        assert!(needs_bootstrap(&[]).is_none());
+    }
+
+    #[test]
+    fn bootstrap_gap_counts_frames_plus_the_start_frame() {
+        let o = orch_cfg();
+        assert!((zero_frame_gap_ms(&o, 0, 16.6667) - 16.6667).abs() < 0.01);
+        assert!((zero_frame_gap_ms(&o, 1, 16.6667) - 33.3333).abs() < 0.02);
+        // Измеренный период кадра важнее номинального FPS.
+        assert!((zero_frame_gap_ms(&o, 0, 26.0) - 26.0).abs() < 0.01);
+        // Явная настройка важнее всего.
+        let mut o = orch_cfg();
+        o.zero_frame_gap_ms = 10.0;
+        assert_eq!(zero_frame_gap_ms(&o, 0, 26.0), 10.0);
+        // Период не измерился — берём номинальный.
+        let o = orch_cfg();
+        assert!((zero_frame_gap_ms(&o, 0, f64::NAN) - 16.6667).abs() < 0.01);
+    }
+
 
     #[test]
     fn adaptive_wall_timeout_scales_for_long_plans() {

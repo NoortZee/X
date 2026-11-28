@@ -10,6 +10,7 @@ mod memory;
 mod orchestrator;
 mod phantom;
 mod replay;
+mod sayo;
 #[path = "../stones/mod.rs"]
 mod stones;
 #[path = "../mystic/mod.rs"]
@@ -50,6 +51,8 @@ const MENU: &str = r#"
   Enter / rehearse    record + play
   record              only record
   play [файл]         only play; без аргумента — реплей под текущую раскладку
+  sayo [файл] [мс]    скрипт SayoDevice (.txt) из реплея: тапы вместо phantom
+                       без файла — реплей под текущую раскладку; мс — загрузка уровня (1000)
   calibrate           predict_lead_ms test (10 taps)
   catacombs [1..10]    загрузить модуль; 1..10 — скорость персонажа (по умолчанию 1)
                        Ctrl+C — выгрузить модуль и вернуться в меню
@@ -134,6 +137,8 @@ fn prune_base_dir(dir: &Path, images: &Path, keep: usize) {
                 let _ = std::fs::remove_file(&png);
             }
         }
+        // Скрипт SayoDevice — производная от прогона: вместе с ним и уходит.
+        let _ = std::fs::remove_file(sayo::sidecar(&path));
     }
 }
 
@@ -369,6 +374,24 @@ fn report_layout_failure(base: &mut BaseModule) {
 }
 
 
+/// Кадры прыжков плана.
+fn plan_jump_frames(events: &[ReplayEvent]) -> std::collections::BTreeSet<i64> {
+    events
+        .iter()
+        .filter(|e| e.name == "jump")
+        .map(|e| e.frame)
+        .collect()
+}
+
+/// Кадры прыжков, которые загрузчик видит в блоке `state`: строка якоря
+/// прыжком не считается (`parse_replay_md` её исключает).
+fn state_jump_frames(rows: &[Value], anchor: Option<i64>) -> std::collections::BTreeSet<i64> {
+    rows.iter()
+        .filter_map(|row| row.get("frame").and_then(|v| v.as_i64()))
+        .filter(|frame| Some(*frame) != anchor)
+        .collect()
+}
+
 /// Оставить в блоке `state` только кадры прыжков и якорь: полный покадровый
 /// лог в файле не нужен, сверка при `play` идёт по этим кадрам.
 fn state_at_jumps(body_frames: &[Value], anchor: Option<i64>, events: &[ReplayEvent]) -> Vec<Value> {
@@ -393,6 +416,8 @@ fn state_at_jumps(body_frames: &[Value], anchor: Option<i64>, events: &[ReplayEv
         .collect()
 }
 
+/// Возвращает `true`, если реплей записан: по `false` (Ctrl+C на остановке,
+/// отмена до старта, ошибка) вызывающий не запускает воспроизведение.
 fn do_record(
     agent: &mut TasAgent<'_>,
     base: &mut BaseModule,
@@ -400,14 +425,14 @@ fn do_record(
     replays_root: &Path,
     rx: &mpsc::Receiver<String>,
     aborted: &AtomicBool,
-) {
+) -> bool {
     eprintln!("INFO main: === RECORD ===");
     println!("Войдите на уровень в замороженном состоянии.");
     println!("(важно: уровень должен быть собран уже при работающем TAS —");
     println!(" раскладку читаем хуком загрузки уровня, а не из памяти после забега)");
     if wait_enter_or_abort("Enter — НАЧАТЬ запись... ", rx, aborted).is_none() {
         eprintln!("WARN main: record cancelled before start");
-        return;
+        return false;
     }
 
     // Раскладку снимаем до забега: уровень уже загружен, а после финиша клиент
@@ -428,11 +453,11 @@ fn do_record(
 
     if let Err(e) = agent.ensure_pump() {
         eprintln!("ERROR main: ensure_pump failed: {e}");
-        return;
+        return false;
     }
     if let Err(e) = agent.detect_start() {
         eprintln!("ERROR main: detect_start failed: {e}");
-        return;
+        return false;
     }
     // Кадр снимаем только если под эту пару (скелет, раскладка) его ещё нет:
     // второй вариант того же уровня — то же подземелье.
@@ -457,7 +482,10 @@ fn do_record(
     };
 
     println!("🔴 запись... Играйте (первый тап — старт уровня).");
-    if wait_enter_or_abort("Enter — ОСТАНОВИТЬ... ", rx, aborted).is_none() {
+    // Клавиша остановки и есть решение о сохранении: Enter пишет реплей,
+    // Ctrl+C отменяет запись. Дополнительных подтверждений нет.
+    let stop_by_abort = wait_enter_or_abort("Enter — ОСТАНОВИТЬ... ", rx, aborted).is_none();
+    if stop_by_abort {
         eprintln!("WARN main: record stop forced by Ctrl+C");
     }
 
@@ -465,9 +493,14 @@ fn do_record(
         Ok(e) => e,
         Err(e) => {
             eprintln!("ERROR main: detect_stop failed: {e}");
-            return;
+            return false;
         }
     };
+    // Ctrl+C на остановке — отмена: файл не пишем, меню и сессия остаются.
+    if stop_by_abort {
+        eprintln!("INFO main: запись отменена (Ctrl+C) — реплей не сохранён");
+        return false;
+    }
     let body = agent.detect_get_body_frames().unwrap_or_default();
 
     let (kind, anchor) = match find_anchor(&events, &body) {
@@ -479,7 +512,7 @@ fn do_record(
         eprintln!("ERROR main: в прогоне не было ни одного прыжка — файл не создан.");
         eprintln!("      реплей хранит прыжки (вызов jumpFn); проверьте, что тап доходит до");
         eprintln!("      игры и уровень разморожен (старт уровня — первый тап по экрану)");
-        return;
+        return false;
     }
 
     if layout.is_null() {
@@ -548,6 +581,23 @@ fn do_record(
     }
 
     let state = state_at_jumps(&body, anchor, &events);
+    // Блоки `state` и `frames` обязаны совпадать по прыжкам, иначе файл не
+    // загрузится («файл противоречив»). Строки тела на прыжке может не быть —
+    // например, прыжок случился на кадре разморозки, до первого обновления героя,
+    // или совпал с кадром якоря. Тогда state не пишем вовсе: план остаётся, эталон
+    // состояния просто не сверяется.
+    let plan_jumps = plan_jump_frames(&events);
+    let state_jumps = state_jump_frames(&state, anchor);
+    let state = if state_jumps == plan_jumps {
+        state
+    } else {
+        eprintln!(
+            "WARN main: строк состояния не совпадают с прыжками ({} из {}) — блок state не пишу, останется план frames",
+            state_jumps.len(),
+            plan_jumps.len()
+        );
+        Vec::new()
+    };
     let state_rows = state.len();
     let has_state = state_rows > 0;
     let anchor_text = match (&kind, anchor) {
@@ -578,7 +628,7 @@ fn do_record(
 
     if let Err(e) = save_replay_md(&md_path, &out) {
         eprintln!("ERROR main: failed to save replay: {e}");
-        return;
+        return false;
     }
     prune_base_dir(&dir, &images_dir, cfg.replays.keep_per_base);
 
@@ -602,7 +652,10 @@ fn do_record(
             "WARN main: состояния на прыжках меньше, чем прыжков ({state_rows} из {jumps_count})"
         );
     }
+    true
 }
+
+
 /// Фоновое слежение за текущим подземельем: клиент разобрал новый макет —
 /// ищем точное совпадение (скелет и раскладка) и предлагаем сыграть.
 /// Опрос идёт в менюшном цикле: RPC к Frida остаются в одном потоке.
@@ -889,6 +942,16 @@ fn do_play(
     let jumps_n = replay.events.iter().filter(|e| e.name == "jump").count();
     println!("anchor: {}={anchor}, jumps={jumps_n}", kind_text(&replay));
     println!("Войдите на уровень в замороженном состоянии.");
+    // Первый прыжок в нулевом кадре обычным тапом не достать: цель наступает не
+    // позже кадра, в котором хост узнаёт якорь. Стартовый тап делает сам TAS.
+    if let Some(step) = orchestrator::needs_bootstrap(&build_plan(&replay.events, anchor)) {
+        println!(
+            "⚠ первый прыжок плана — кадр {} от якоря: обычным тапом его не достать.",
+            step.frame_delta
+        );
+        println!("🟠 TAS СДЕЛАЕТ 2 ТАПА: 1-Й СТАРТУЕТ УРОВЕНЬ, 2-Й ПРЫГАЕТ В ПЕРВОМ КАДРЕ ГЕРОЯ.");
+        println!("🟠 УРОВЕНЬ САМИ НЕ СТАРТУЙТЕ — ЭТО СДЕЛАЕТ TAS.");
+    }
     if wait_enter_or_abort("Enter — старт play... ", rx, aborted).is_none() {
         eprintln!("WARN main: play cancelled before start");
         return;
@@ -1059,6 +1122,64 @@ fn do_calibrate(
         println!("tap_ms: med={:.1}ms", tap_ms[tap_ms.len() / 2]);
     }
     println!("\n⚠ калибровка шумит (FPS-джиттер). Дефолт predict_lead_ms=0 — работает лучше.");
+}
+
+/// Скрипт SayoDevice из реплея: `sayo [файл] [задержка_мс]`.
+///
+/// Без файла берётся реплей под текущую раскладку (как у `play`), без задержки —
+/// [`sayo::LEAD_MS`]. Скрипт пишется рядом с md: `<время>(N).txt`.
+fn do_sayo(base: &mut BaseModule, replays_root: &Path, args: &[&str]) {
+    let mut target: Option<&str> = None;
+    let mut lead = sayo::LEAD_MS;
+    for arg in args {
+        match arg.parse::<u64>() {
+            Ok(ms) => lead = ms,
+            Err(_) if target.is_none() => target = Some(arg),
+            Err(_) => println!("sayo: лишний аргумент {arg:?} — ожидалось [файл] [мс]"),
+        }
+    }
+
+    let path = match target {
+        Some(value) => match resolve_replay_arg(replays_root, value) {
+            Ok(path) => path,
+            Err(message) => {
+                println!("{message}");
+                return;
+            }
+        },
+        None => match pick_replay(replays_root, base) {
+            Some((path, why)) => {
+                println!("sayo: реплей ({why}): {}", path.display());
+                path
+            }
+            None => {
+                println!(
+                    "sayo: нет реплея под текущую раскладку — укажи файл: sayo <файл> [задержка_мс]"
+                );
+                return;
+            }
+        },
+    };
+
+    match sayo::convert(&path, lead) {
+        Ok(report) => {
+            let source = match report.source {
+                sayo::SayoSource::Frames => format!("{} @{} fps", report.source.label(), report.fps),
+                sayo::SayoSource::Millis => report.source.label().to_string(),
+            };
+            println!(
+                "sayo: {} тапов, {} -> {} (загрузка {} мс, тап {} мс, последний тап на {} мс{})",
+                report.taps,
+                source,
+                report.path.display(),
+                report.lead_ms,
+                report.press_ms,
+                report.last_tap_ms,
+                if report.overwrote { ", файл перезаписан" } else { "" },
+            );
+        }
+        Err(e) => eprintln!("ERROR sayo: {e}"),
+    }
 }
 
 fn do_dry_run(replays_root: &Path, base: &mut BaseModule, explicit: Option<&Path>) {
@@ -1322,10 +1443,11 @@ fn run_session<'a>(
         match cmd.as_str() {
             "" | "rehearse" | "r" => {
                 watch.take_pending();
-                do_record(&mut agent, &mut base_mod, &cfg, &replays_root, &stdin_rx, &aborted);
+                let saved =
+                    do_record(&mut agent, &mut base_mod, &cfg, &replays_root, &stdin_rx, &aborted);
                 // Записан новый вариант — показываем, что теперь доступно.
                 watch.refresh(&mut base_mod, &replays_root);
-                if !aborted.load(Ordering::SeqCst) {
+                if saved && !aborted.load(Ordering::SeqCst) {
                     do_play(
                         &mut agent,
                         &mut phantom,
@@ -1344,7 +1466,8 @@ fn run_session<'a>(
             }
             "record" | "rec" => {
                 watch.take_pending();
-                do_record(&mut agent, &mut base_mod, &cfg, &replays_root, &stdin_rx, &aborted);
+                let _ =
+                    do_record(&mut agent, &mut base_mod, &cfg, &replays_root, &stdin_rx, &aborted);
                 watch.refresh(&mut base_mod, &replays_root);
             }
             _ if matches!(first.as_str(), "y" | "yes" | "go") => {
@@ -1435,6 +1558,10 @@ fn run_session<'a>(
                     );
                     watch.refresh(&mut base_mod, &replays_root);
                 }
+            }
+            _ if matches!(first.as_str(), "sayo" | "sy") => {
+                let parts: Vec<&str> = raw_trimmed.split_whitespace().skip(1).collect();
+                do_sayo(&mut base_mod, &replays_root, &parts);
             }
             "calibrate" | "cal" => {
                 do_calibrate(&mut agent, &mut phantom, &cfg, &stdin_rx, &aborted);
@@ -1551,6 +1678,73 @@ fn run_session<'a>(
 
 
 
+
+
+#[cfg(test)]
+mod record_state_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(frame: i64, name: &str) -> ReplayEvent {
+        ReplayEvent { frame, name: name.into() }
+    }
+
+    #[test]
+    fn state_rows_must_cover_every_jump_frame() {
+        // Реальный случай: прыжок на кадре разморозки (1914) раньше якоря (1915).
+        let events = vec![event(1915, "first_hero_update"), event(1914, "jump")];
+        let plan = plan_jump_frames(&events);
+        assert_eq!(plan.len(), 1);
+        // Строка якоря есть, строки прыжка нет — state писать нельзя.
+        let rows = vec![json!({ "frame": 1915 })];
+        assert_ne!(state_jump_frames(&rows, Some(1915)), plan);
+        // Полный набор — совпадает, state остаётся.
+        let rows = vec![json!({ "frame": 1915 }), json!({ "frame": 1914 })];
+        assert_eq!(state_jump_frames(&rows, Some(1915)), plan);
+    }
+
+    #[test]
+    fn anchor_row_is_not_a_jump() {
+        // Прыжок ровно на кадре якоря: загрузчик такую строку прыжком не считает.
+        let events = vec![event(100, "first_hero_update"), event(100, "jump")];
+        let rows = vec![json!({ "frame": 100 })];
+        assert!(state_jump_frames(&rows, Some(100)).is_empty());
+        assert_eq!(plan_jump_frames(&events).len(), 1);
+    }
+
+    #[test]
+    fn frames_only_replay_with_jump_before_anchor_loads() {
+        let text = [
+            "# base 142614553".to_string(),
+            String::new(),
+            "```yaml".to_string(),
+            "schema: 1".to_string(),
+            "base: 142614553".to_string(),
+            "fps: 60".to_string(),
+            "tap_down_ms: 1".to_string(),
+            "anchor: first_hero_update@1915".to_string(),
+            "jumps: 1".to_string(),
+            "```".to_string(),
+            String::new(),
+            "```frames".to_string(),
+            "delta: true".to_string(),
+            "+-1".to_string(),
+            "```".to_string(),
+            String::new(),
+        ]
+        .join("\n");
+        let replay = crate::replay::parse_replay_md(Path::new("x.md"), &text).unwrap();
+        assert!(!replay.has_state, "state не пишем — и файл читается");
+        let plan = build_plan(&replay.events, 1915);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].frame_delta, 0, "прыжок до якоря даёт дельту 0, не минус");
+        assert!(
+            crate::orchestrator::needs_bootstrap(&plan).is_some(),
+            "нулевой кадр — значит стартовая пара тапов"
+        );
+    }
+
+}
 
 #[cfg(test)]
 mod prune_tests {
