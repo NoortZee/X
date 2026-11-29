@@ -156,6 +156,14 @@ replays:
   keep_per_base: 10
   # Чем открывать PNG реплея (номер варианта в предложении или "png 1").
   viewer: "xdg-open"
+  # Кадр базы прямо в консоли (предложение сыграть и `replays`).
+  #   auto  — по переменным окружения: kitty/ghostty → kitty graphics,
+  #           iTerm2/WezTerm/VS Code → OSC 1337, foot/mlterm/mintty/contour/
+  #           Konsole → sixel (если установлен img2sixel)
+  #   kitty | iterm | sixel — принудительно (когда auto не угадал)
+  #   ascii — приближение через img2txt (это не картинка)
+  #   off   — не рисовать; true/false понимаются как auto/off
+  preview: auto
   # Скриншот базы в шапку реплея: снимается в момент первого апдейта персонажа.
   # Только чтение: `adb exec-out screencap -p`, в игру ничего не пишется.
   screenshot:

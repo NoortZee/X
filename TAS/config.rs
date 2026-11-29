@@ -244,6 +244,13 @@ pub struct ReplaysConfig {
     /// Чем открывать PNG реплея по команде: имя программы в PATH.
     #[serde(default = "d_viewer")]
     pub viewer: String,
+    /// Превью кадра базы в консоли: `auto` | `kitty` | `iterm` | `sixel` |
+    /// `ascii` | `off` (плюс `true`/`false` = `auto`/`off`). `auto` смотрит
+    /// переменные окружения: kitty/ghostty, iTerm2/WezTerm/VS Code, sixel-терминалы
+    /// (последние — только если установлен `img2sixel`). Нет поддержки — печатается
+    /// путь к png, остальное работает как обычно.
+    #[serde(default)]
+    pub preview: crate::preview::PreviewSetting,
     #[serde(default)]
     pub screenshot: ScreenshotConfig,
 }
@@ -254,6 +261,7 @@ impl Default for ReplaysConfig {
             dir: "replays".into(),
             keep_per_base: 10,
             viewer: "xdg-open".into(),
+            preview: crate::preview::PreviewSetting::default(),
             screenshot: ScreenshotConfig::default(),
         }
     }

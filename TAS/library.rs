@@ -435,7 +435,56 @@ pub(crate) fn show_replay_image(replay_md: &Path, viewer: &str) {
 /// `all = false` — только текущий скелет (тот, что загружен на экране): именно
 /// его ищет игрок. Если под него ничего нет, печатается явное сообщение, а не
 /// чужие записи. `all = true` или неизвестный текущий скелет — вся коллекция.
-pub(crate) fn format_replays(root: &Path, current: Option<(i64, String)>, all: bool) -> Vec<String> {
+/// Строки превью кадра для одного реплея: заголовок с именем png и сам кадр с
+/// общим отступом. `None`-случай (нет `img2txt`) печатает путь — файл всё равно
+/// можно открыть.
+pub(crate) fn preview_block(
+    previews: &mut crate::preview::Previews,
+    replay_md: &Path,
+    indent: &str,
+) -> Vec<String> {
+    let Some(png) = screenshot_of(replay_md) else {
+        return vec![format!("{indent}кадр: нет (скриншот не снимался)")];
+    };
+    let name = png
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("png");
+    let is_image = previews.is_image();
+    if !previews.renders() {
+        let mode = previews.mode();
+        return vec![format!(
+            "{indent}кадр: {} (превью {}: терминал не умеет картинки — replays.preview = kitty|iterm|sixel|ascii)",
+            png.display(),
+            mode.label()
+        )];
+    }
+    match previews.lines(&png) {
+        Some(lines) => {
+            let mut out = Vec::with_capacity(lines.len() + 1);
+            out.push(format!("{indent}кадр: {name} ({})", previews.mode().label()));
+            if is_image {
+                // Escape-последовательности картинки отступом не сдвигаем.
+                out.extend(lines);
+            } else {
+                out.extend(lines.into_iter().map(|line| format!("{indent}{line}")));
+            }
+            out
+        }
+        None => vec![format!(
+            "{indent}кадр: {} (превью {} не отрисовалось)",
+            png.display(),
+            previews.mode().label()
+        )],
+    }
+}
+
+pub(crate) fn format_replays(
+    root: &Path,
+    current: Option<(i64, String)>,
+    all: bool,
+    preview: &crate::preview::PreviewSetting,
+) -> Vec<String> {
     let mut groups: BTreeMap<i64, BTreeMap<String, Vec<ReplayVariant>>> = BTreeMap::new();
     let mut broken: Vec<(String, String)> = Vec::new();
     for path in list_replays(root) {
@@ -550,8 +599,12 @@ pub(crate) fn format_replays(root: &Path, current: Option<(i64, String)>, all: b
                 "  раскладка {layout}{}",
                 if same_layout { "   <- на экране сейчас" } else { "" }
             ));
+            let mut previews = crate::preview::Previews::new(preview);
             for (i, variant) in variants.iter().enumerate() {
                 out.push(format!("    {}", variant.line(i + 1)));
+                if previews.wanted() {
+                    out.extend(preview_block(&mut previews, &variant.path, "      "));
+                }
             }
         }
     }
@@ -677,7 +730,7 @@ mod watch_tests {
             other => panic!("ожидалось точное совпадение, получено {other:?}"),
         }
         // В списке она видна и честно подписана.
-        let listed = format_replays(&root, Some((199_477_120, "16f12745".into())), true).join("\n");
+        let listed = format_replays(&root, Some((199_477_120, "16f12745".into())), true, &crate::preview::PreviewSetting::Flag(false)).join("\n");
         let empty_line = listed
             .lines()
             .find(|line| line.contains("без прыжков"))
@@ -685,6 +738,19 @@ mod watch_tests {
         assert!(
             !empty_line.contains("БЛОКА STATE НЕТ"),
             "у пустой записи нет плана, предупреждение про state лишнее: {empty_line}"
+        );
+        // С включённым превью список честно говорит, что кадра нет (img2txt тут
+        // не нужен: файл скриншота отсутствует).
+        let with_preview = format_replays(
+            &root,
+            Some((199_477_120, "16f12745".into())),
+            true,
+            &crate::preview::PreviewSetting::Flag(true),
+        )
+        .join("\n");
+        assert!(
+            with_preview.contains("кадр: нет (скриншот не снимался)"),
+            "{with_preview}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -797,26 +863,26 @@ mod watch_tests {
         write_replay(&root, 17_794_082, "394ec424", Some(1));
 
         // без "all" — только текущий скелет
-        let lines = format_replays(&root, Some((142_614_553, "1d539025".into())), false);
+        let lines = format_replays(&root, Some((142_614_553, "1d539025".into())), false, &crate::preview::PreviewSetting::Flag(false));
         let text = lines.join(chr_n());
         assert!(text.contains("скелет seed=142614553"), "{text}");
         assert!(text.contains("раскладка 1d539025   <- на экране сейчас"), "{text}");
         assert!(!text.contains("seed 17794082"), "чужие скелеты не показываем: {text}");
 
         // под текущий скелет записей нет — явное сообщение вместо чужих
-        let missing = format_replays(&root, Some((1032192, "2a9ab8b2".into())), false);
+        let missing = format_replays(&root, Some((1032192, "2a9ab8b2".into())), false, &crate::preview::PreviewSetting::Flag(false));
         let text = missing.join(chr_n());
         assert!(text.contains("ПОД ВАШ СКЕЛЕТ ЕЩЁ НЕТ ЗАПИСЕЙ!"), "{text}");
         assert!(!text.contains("раскладка 394ec424"), "{text}");
 
         // "all" — вся коллекция
-        let everything = format_replays(&root, Some((142_614_553, "1d539025".into())), true);
+        let everything = format_replays(&root, Some((142_614_553, "1d539025".into())), true, &crate::preview::PreviewSetting::Flag(false));
         let text = everything.join(chr_n());
         assert!(text.contains("всего 3 записи в 2 базах"), "{text}");
         assert!(text.contains("seed 17794082: 1 раскладка"), "{text}");
         assert!(text.contains("seed 142614553: 2 раскладки"), "{text}");
 
-        let empty = format_replays(&root.join("nope"), None, false);
+        let empty = format_replays(&root.join("nope"), None, false, &crate::preview::PreviewSetting::Flag(false));
         assert_eq!(empty, vec!["реплеев нет — сначала record".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -993,7 +1059,7 @@ mod readme_tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("README.md"), "# записи прогонов\n").unwrap();
 
-        let empty = format_replays(&root, None, true);
+        let empty = format_replays(&root, None, true, &crate::preview::PreviewSetting::Flag(false));
         assert_eq!(empty, vec!["реплеев нет — сначала record".to_string()]);
 
         let dir = root.join("17794082");
@@ -1018,7 +1084,7 @@ mod readme_tests {
         };
         save_replay_md(&dir.join("20260101-000001(1).md"), &replay).unwrap();
 
-        let listing = format_replays(&root, None, true).join("\n");
+        let listing = format_replays(&root, None, true, &crate::preview::PreviewSetting::Flag(false)).join("\n");
         assert!(listing.contains("17794082"), "{listing}");
         assert!(!listing.contains("не читаются"), "README не должен считаться битым: {listing}");
         let _ = std::fs::remove_dir_all(&root);

@@ -166,6 +166,8 @@ adb -s "$TAS_ADB_DEVICE" shell wm size
 
 ShellCheck — необязательный инструмент разработки, он не устанавливается как зависимость TAS. Для выполнения соответствующей команды установите его отдельно.
 
+Превью кадра базы в консоли (`replays.preview`, см. [REPLAY.md](REPLAY.md)) — тоже необязательное: ImageMagick (`magick`/`convert`) ужимает кадр и кодирует sixel для шестисельных терминалов (`img2sixel` из libsixel — запасной вариант), `img2txt` (libcaca) нужен только для режима `ascii`. Протоколы kitty и iTerm2 внешних программ не требуют. Без всего этого TAS печатает путь к png, остальное работает как обычно.
+
 ```bash
 bash -n start/install.sh start/start.sh
 shellcheck start/install.sh start/start.sh

@@ -394,6 +394,10 @@ fn render(replay: &Replay, rows: &[String], script: &str) -> Vec<String> {
         };
         out.push(format!("![{alt}]({shot})"));
         out.push(String::new());
+        // Отдельная ссылка на тот же файл: в части просмотрщиков клик по
+        // встроенной картинке ничего не делает, а по ссылке открывается png.
+        out.push(format!("[Открыть кадр]({shot})"));
+        out.push(String::new());
     }
     out.push("```yaml".into());
     out.extend(meta_block(&replay.meta));
@@ -1135,6 +1139,9 @@ delta: true
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# base 199477120"));
         assert!(text.contains("![base 199477120](20261128-155103.png)"));
+        // Тот же файл кликабельной ссылкой: встроенную картинку не все
+        // просмотрщики открывают по клику.
+        assert!(text.contains("[Открыть кадр](20261128-155103.png)"));
         assert!(text.contains("- { slot: 0, type: 1, x: 704, y: 498 }"));
 
         let loaded = load_replay_md(&path).unwrap();

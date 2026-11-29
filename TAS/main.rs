@@ -9,6 +9,7 @@ mod frida_agent;
 mod memory;
 mod orchestrator;
 mod phantom;
+mod preview;
 mod replay;
 mod sayo;
 #[path = "../stones/mod.rs"]
@@ -709,15 +710,18 @@ struct DungeonWatch {
     pending: Vec<ReplayVariant>,
     next_poll: std::time::Instant,
     disabled: bool,
+    /// Кэш превью кадров: один PNG часто общий у нескольких вариантов.
+    previews: crate::preview::Previews,
 }
 
 impl DungeonWatch {
-    fn new() -> Self {
+    fn new(preview: &crate::preview::PreviewSetting) -> Self {
         Self {
             last_loads: None,
             pending: Vec::new(),
             next_poll: std::time::Instant::now(),
             disabled: false,
+            previews: crate::preview::Previews::new(preview),
         }
     }
 
@@ -815,6 +819,13 @@ impl DungeonWatch {
                 );
                 for (i, variant) in variants.iter().enumerate() {
                     println!("│  {}", variant.line(i + 1));
+                    if self.previews.wanted() {
+                        for line in
+                            crate::library::preview_block(&mut self.previews, &variant.path, "│     ")
+                        {
+                            println!("{line}");
+                        }
+                    }
                 }
                 println!(
                     "└─ y — сыграть последний, y <номер> — конкретный, <номер> — показать png, dry-run — только план"
@@ -1445,7 +1456,7 @@ fn run_session<'a>(
         &cfg.screen,
     );
     // Слежение за текущей базой: пока меню ждёт ввода, опрашиваем разбор макета.
-    let mut watch = DungeonWatch::new();
+    let mut watch = DungeonWatch::new(&cfg.replays.preview);
 
     let mut quit = false;
     loop {
@@ -1632,7 +1643,7 @@ fn run_session<'a>(
                     argument.as_deref().map(|a| a.to_ascii_lowercase()).as_deref(),
                     Some("all") | Some("все") | Some("every")
                 );
-                for line in format_replays(&replays_root, current, all) {
+                for line in format_replays(&replays_root, current, all, &cfg.replays.preview) {
                     println!("{line}");
                 }
                 watch.refresh(&mut base_mod, &replays_root);
