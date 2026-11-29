@@ -163,15 +163,18 @@ function isVolatileObstacle(type) {
     return VOLATILE_OBSTACLES.indexOf(type | 0) !== -1;
 }
 
-// FNV-1a 32 по (slot, type, x, y) каждой ловушки: подпись раскладки.
-// Одна и та же расстановка -> одна и та же подпись; реплей сверяется по ней,
-// потому что f5 (Dungeon.f5) общий у разных баз и сам по себе базу не
-// различает.
+// FNV-1a 32 по отсортированным (type, x, y) каждой ловушки: подпись раскладки.
+// Порядок и `slot` не учитываются: сервер отдаёт те же объекты в другом порядке
+// и с другими номерами слотов, а это одна и та же база. f5 (Dungeon.f5) общий у
+// разных баз и сам по себе базу не различает, поэтому сверка идёт по подписи.
 function fingerprint(traps) {
+    const key = traps
+        .filter(function (t) { return !isVolatileObstacle(t.type); })
+        .map(function (t) { return [t.type | 0, t.x | 0, t.y | 0]; })
+        .sort(function (a, b) { return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; });
     let h = 0x811c9dc5;
-    for (const t of traps) {
-        if (isVolatileObstacle(t.type)) continue;
-        for (const value of [t.slot, t.type, t.x, t.y]) {
+    for (const item of key) {
+        for (const value of item) {
             const v = value | 0;
             for (let i = 0; i < 4; i++) {
                 h ^= (v >>> (i * 8)) & 0xff;
@@ -190,19 +193,27 @@ function layoutOf(dungeon) {
     try { out.mode = dungeon.add(D.header.mode).readS32(); } catch (e) {}
     try { out.f4 = dungeon.add(D.header.f4).readS32(); } catch (e) {}
     const list = _obstacles(dungeon) || [];
+    let volatile = 0;
     for (const o of list) {
         try {
+            const type = o.add(D.obstacles.type).readS32();
+            // Крошки опыта в раскладке не участвуют вовсе: ни в списке ловушек,
+            // ни в подписи — сервер расставляет их заново на каждую попытку.
+            if (isVolatileObstacle(type)) { volatile++; continue; }
             out.traps.push({
                 slot: o.add(D.obstacles.slot).readS32(),
-                type: o.add(D.obstacles.type).readS32(),
+                type: type,
                 x: o.add(D.obstacles.x).readS32(),
                 y: o.add(D.obstacles.y).readS32(),
             });
         } catch (e) {}
     }
+    // Канонический порядок: один и тот же набор объектов должен давать один и
+    // тот же файл, даже если клиент отдал их в другом порядке.
+    out.traps.sort(function (a, b) { return a.type - b.type || a.x - b.x || a.y - b.y; });
     out.layout = fingerprint(out.traps);
-    // Сколько объектов не участвует в подписи: видно в статусе и в логе записи.
-    out.volatile = out.traps.filter(function (t) { return isVolatileObstacle(t.type); }).length;
+    // Сколько объектов отброшено: видно в статусе и в строке записи.
+    out.volatile = volatile;
     return out;
 }
 
@@ -223,6 +234,8 @@ function _moveObjects(dungeon, where) {
             // Предохранитель: пишем только в то, что похоже на Dungeon_Obstacle,
             // иначе смещения после апдейта испортят постороннюю память.
             if (type < 1 || type > 255 || slot < 0 || slot > D.obstacles.max) { skipped++; continue; }
+            // Крошки опыта — не часть раскладки: reset их не трогает.
+            if (isVolatileObstacle(type)) { skipped++; continue; }
             if (samples.length < 8) {
                 samples.push({ slot: slot, type: type,
                     x: o.add(D.obstacles.x).readS32(), y: o.add(D.obstacles.y).readS32() });

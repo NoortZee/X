@@ -1219,9 +1219,14 @@ fn dungeon_traps(dungeon: &Value) -> Vec<crate::replay::Trap> {
         .filter_map(|item| {
             let obs = item.get("from_rep8")?;
             let num = |key: &str| obs.get(key).and_then(|v| v.as_i64()).unwrap_or(i64::MIN);
+            let kind = num("type");
+            // Крошки опыта в раскладке не участвуют: старые дампы их ещё содержат.
+            if crate::replay::is_volatile_obstacle(kind) {
+                return None;
+            }
             Some(crate::replay::Trap {
                 slot: num("slot"),
-                kind: num("type"),
+                kind,
                 x: num("x"),
                 y: num("y"),
             })
@@ -1671,6 +1676,9 @@ mod tests {
         let without = dungeon(&[(0, 1, 256, 114)]);
         assert_eq!(layout_fp(&with), layout_fp(&moved));
         assert_eq!(layout_fp(&with), layout_fp(&without));
+        // И в списке ловушек их тоже нет — раскладка это только настоящие объекты.
+        assert_eq!(dungeon_traps(&with).len(), 1);
+        assert!(dungeon_traps(&with).iter().all(|t| t.kind != 18));
     }
 
     #[test]

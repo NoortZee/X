@@ -297,9 +297,14 @@ fn arm_screenshot(agent: &mut TasAgent<'_>, cfg: &Config) -> PendingShot {
 }
 
 fn trap_from(value: &Value) -> Option<Trap> {
+    let kind = value.get("type")?.as_i64()?;
+    // Крошки опыта (ExpCrumb) — не раскладка: в реплей они не попадают.
+    if replay::is_volatile_obstacle(kind) {
+        return None;
+    }
     Some(Trap {
         slot: value.get("slot")?.as_i64()?,
-        kind: value.get("type")?.as_i64()?,
+        kind,
         x: value.get("x")?.as_i64()?,
         y: value.get("y")?.as_i64()?,
     })
@@ -351,7 +356,7 @@ fn layout_status(layout: &Value) -> String {
         .unwrap_or(0);
     let crumbs = layout.get("volatile").and_then(|v| v.as_u64()).unwrap_or(0);
     let crumbs = if crumbs > 0 {
-        format!(", крошек опыта {crumbs} (в подписи не участвуют)")
+        format!(", крошек опыта {crumbs} (в раскладке не участвуют)")
     } else {
         String::new()
     };
@@ -1745,6 +1750,14 @@ fn run_session<'a>(
 #[cfg(test)]
 mod empty_record_tests {
     use super::*;
+
+    #[test]
+    fn crumbs_never_become_layout_traps() {
+        let real = serde_json::json!({ "slot": 0, "type": 1, "x": 64, "y": 306 });
+        let crumb = serde_json::json!({ "slot": 8, "type": 18, "x": 156, "y": 306 });
+        assert!(trap_from(&real).is_some());
+        assert!(trap_from(&crumb).is_none(), "крошка в раскладку не попадает");
+    }
 
     #[test]
     fn only_y_saves_an_empty_record() {

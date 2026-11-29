@@ -34,13 +34,29 @@ pub fn is_volatile_obstacle(kind: i64) -> bool {
     VOLATILE_OBSTACLE_TYPES.contains(&kind)
 }
 
-/// FNV-1a 32 по (slot, type, x, y) стабильных ловушек — ровно то же считает
-/// `base/hook.js::fingerprint`. Подпись описывает авторскую раскладку базы, а не
-/// то, что сервер подкинул в конкретную попытку.
+/// Ключ раскладки: что делает объекты базой и не зависит от попытки.
+///
+/// `slot` — это место в repeated-поле, а не свойство объекта: сервер выдаёт те
+/// же ловушки в другом порядке и с другими номерами слотов (проверено на двух
+/// записях одной базы). Поэтому подпись считается по отсортированным
+/// `(type, x, y)` — порядок и слоты на неё не влияют.
+pub fn layout_key(traps: &[Trap]) -> Vec<(i64, i64, i64)> {
+    let mut key: Vec<(i64, i64, i64)> = traps
+        .iter()
+        .filter(|trap| !is_volatile_obstacle(trap.kind))
+        .map(|trap| (trap.kind, trap.x, trap.y))
+        .collect();
+    key.sort_unstable();
+    key
+}
+
+/// FNV-1a 32 по `layout_key` — ровно то же считает `base/hook.js::fingerprint`.
+/// Подпись описывает авторскую раскладку базы, а не то, что сервер подкинул в
+/// конкретную попытку.
 pub fn layout_hash(traps: &[Trap]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
-    for trap in traps.iter().filter(|trap| !is_volatile_obstacle(trap.kind)) {
-        for value in [trap.slot, trap.kind, trap.x, trap.y] {
+    for (kind, x, y) in layout_key(traps) {
+        for value in [kind, x, y] {
             for byte in (value as i32).to_le_bytes() {
                 h ^= byte as u32;
                 h = h.wrapping_mul(0x0100_0193);
@@ -364,8 +380,15 @@ fn meta_block(meta: &Meta) -> Vec<String> {
 }
 
 fn trap_block(traps: &[Trap]) -> Vec<String> {
+    // Канонический порядок (type, x, y): одна и та же база должна выглядеть в
+    // файле одинаково, даже если клиент отдал объекты в другом порядке.
+    let mut sorted: Vec<&Trap> = traps
+        .iter()
+        .filter(|trap| !is_volatile_obstacle(trap.kind))
+        .collect();
+    sorted.sort_by_key(|trap| (trap.kind, trap.x, trap.y));
     let mut out = vec!["traps:".to_string()];
-    for t in traps {
+    for t in sorted {
         out.push(format!(
             "  - {{ slot: {}, type: {}, x: {}, y: {} }}",
             t.slot, t.kind, t.x, t.y
@@ -797,9 +820,16 @@ pub fn parse_replay_md(path: &Path, text: &str) -> Result<Replay, ReplayIoError>
         .replace('\r', "\n");
     let (blocks, _prose) = split_blocks(&clean).map_err(|e| ReplayIoError::at(path, e))?;
     let Blocks { meta, traps, script, state } = collect_blocks(path, &blocks)?;
+    // Крошки опыта не раскладка: файлы, записанные до этого правила, их ещё
+    // содержат — выбрасываем при чтении, чтобы счётчики и подпись совпадали с
+    // тем, что читается с живой базы.
+    let mut traps: Vec<Trap> = traps
+        .into_iter()
+        .filter(|trap| !is_volatile_obstacle(trap.kind))
+        .collect();
+    traps.sort_by_key(|trap| (trap.kind, trap.x, trap.y));
     // Подпись раскладки — свойство самих ловушек файла, а не кэш в шапке:
-    // пересчитываем её из `traps`. Так записи, сделанные до исключения крошек
-    // опыта, снова совпадают с базой (раньше `ExpCrumb` входил в подпись).
+    // пересчитываем её из `traps`.
     let meta = if traps.is_empty() {
         meta
     } else {
@@ -1027,6 +1057,62 @@ mod tests {
     }
 
     #[test]
+    fn layout_ignores_slot_numbers_and_order() {
+        // Реальные две записи одной базы: те же объекты, но порядок другой и слоты
+        // 2/4 поменялись местами — подпись обязана совпасть.
+        let a = vec![
+            Trap { slot: 0, kind: 1, x: 832, y: 370 },
+            Trap { slot: 1, kind: 2, x: 192, y: 163 },
+            Trap { slot: 2, kind: 11, x: 768, y: 256 },
+            Trap { slot: 3, kind: 12, x: 512, y: 320 },
+            Trap { slot: 4, kind: 11, x: 832, y: 320 },
+            Trap { slot: 5, kind: 39, x: 672, y: 352 },
+            Trap { slot: 6, kind: 9, x: 672, y: 352 },
+            Trap { slot: 7, kind: 21, x: 480, y: 416 },
+        ];
+        // Второй файл: слоты 2 и 4 поменялись местами, порядок другой.
+        let b = vec![
+            Trap { slot: 0, kind: 1, x: 832, y: 370 },
+            Trap { slot: 1, kind: 2, x: 192, y: 163 },
+            Trap { slot: 2, kind: 11, x: 832, y: 320 },
+            Trap { slot: 3, kind: 12, x: 512, y: 320 },
+            Trap { slot: 4, kind: 11, x: 768, y: 256 },
+            Trap { slot: 5, kind: 39, x: 672, y: 352 },
+            Trap { slot: 6, kind: 9, x: 672, y: 352 },
+            Trap { slot: 7, kind: 21, x: 480, y: 416 },
+        ];
+        assert_eq!(layout_hash(&a), layout_hash(&b));
+        assert_eq!(layout_key(&a), layout_key(&b));
+        // Обе живые записи этой базы дают одну подпись.
+        assert_eq!(layout_fingerprint(&a), "39be0fab");
+        assert_eq!(layout_fingerprint(&b), "39be0fab");
+        // Другой набор объектов — другая подпись.
+        let c = a.iter().take(3).cloned().collect::<Vec<_>>();
+        assert_ne!(layout_hash(&a), layout_hash(&c));
+    }
+
+    #[test]
+    fn md_writes_traps_in_canonical_order() {
+        let path = temp_path("order");
+        let mut replay = sample();
+        replay.traps = vec![
+            Trap { slot: 7, kind: 39, x: 672, y: 352 },
+            Trap { slot: 0, kind: 1, x: 832, y: 370 },
+            Trap { slot: 3, kind: 12, x: 512, y: 320 },
+        ];
+        save_replay_md(&path, &replay).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let types: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("slot:"))
+            .map(|line| line.split("type: ").nth(1).unwrap_or(""))
+            .map(|rest| rest.split(',').next().unwrap_or(""))
+            .collect();
+        assert_eq!(types, vec!["1", "12", "39"], "порядок канонический: type, x, y");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn layout_ignores_exp_crumbs() {
         let traps = |crumps: &[(i64, i64, i64, i64)]| {
             let mut all = vec![
@@ -1088,8 +1174,13 @@ delta: true
 ```
 "#;
         let replay = parse_replay_md(std::path::Path::new("old.md"), text).unwrap();
-        assert_eq!(replay.meta.layout.as_deref(), Some("8dab014f"));
-        assert!(replay.traps.iter().any(|t| t.kind == 18), "сами крошки в файле остаются");
+        assert_eq!(replay.meta.layout.as_deref(), Some("1677ab27"));
+        // Крошки из старого файла при чтении выбрасываются: раскладка — это 8 ловушек.
+        assert_eq!(replay.traps.len(), 8);
+        assert!(
+            replay.traps.iter().all(|t| t.kind != 18),
+            "крошки не должны попадать в раскладку"
+        );
     }
     #[test]
     fn empty_record_roundtrips_by_explicit_consent() {
@@ -1151,7 +1242,7 @@ delta: true
         assert_eq!(loaded.meta.base, original.meta.base);
         // Подпись при загрузке пересчитывается из ловушек файла.
         assert_eq!(loaded.meta.layout.as_deref(), Some(layout_fingerprint(&original.traps).as_str()));
-        assert_eq!(loaded.meta.layout.as_deref(), Some("402f92d3"));
+        assert_eq!(loaded.meta.layout.as_deref(), Some("1cd54d92"));
         assert_eq!(loaded.meta.variant, Some(2));
         assert!(loaded.has_state, "блок state записан и прочитан");
         assert_eq!(loaded.anchor_frame, Some(100));
@@ -1407,7 +1498,10 @@ mod ms_tests {
         assert_eq!(replay.anchor_frame, Some(1));
         assert!(replay.body_frames.is_empty());
         assert!(!replay.has_state);
-        assert_eq!(replay.traps.len(), 8, "раскладка сохранена в файле");
+        // В файле 8 объектов, из них 3 — крошки опыта (type 18): при чтении они
+        // отбрасываются, в раскладке остаются 5 настоящих ловушек.
+        assert_eq!(replay.traps.len(), 5, "крошки из старого файла отброшены");
+        assert!(replay.traps.iter().all(|t| t.kind != 18));
         assert_eq!(replay.meta.base, Some(1_032_192));
     }
 
